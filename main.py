@@ -1,36 +1,20 @@
-"""Undervisited Radar: rank the games most likely to break out.
+"""Undervisited Radar v2: rank the next Roblox breakout.
 
-Approach, fitted on the 12 public practice snapshots:
-  1. Regime of the week.  The whole platform's daily visits drift up in a
-     viral week, stay flat in a normal week, drift down in a quiet week, and
-     fall fastest in a week where nothing breaks out.  Two drift ratios --
-     over all games and over established games (25k+ visits) -- separate the
-     four regimes cleanly on the practice data.
-  2. Per-game physics.  For every eligible game (visits < 25000) project its
-     visits over the next 30 days: take a robust recent level (mean of the
-     last three non-zero days), a growth rate from the two halves of its
-     history, and grow it for ten days before levelling off.  A second
-     projection uses a log-linear fit over the last seven days.  Coverage is
-     projected 30-day visits divided by the visits still needed to reach
-     100,000.  Single-day spikers (one day >= 3x the previous day) and young
-     launch faders (age <= 14 with a very high first day) never break out in
-     the practice data, so they are filtered out.
-  3. Breakout probability.  A small logistic model over log coverage,
-     growth, session length, favourite share and a young-game term, with one
-     intercept per regime.  Session length and favourite share are capped so
-     outliers cannot dominate, and very low favourite share / session length
-     carry an extra penalty: a high projected coverage means little without
-     staying power.  Probabilities are squared to sharpen them; the sharp
-     version picks the list length better.
-  4. List length.  Score per rank is 1/log2(i+1), and the denominator grows
-     with max(picks, breakouts), so extra picks cost points.  Given the
-     regime's distribution over the number of breakouts, choose the prefix
-     length (0..10) with the highest expected score.  An empty list wins when
-     the week looks like a no-breakout week.
+How it works (fitted on the 12 public practice snapshots):
+  1. Regime: a Gaussian naive-Bayes classifier over the platform drift
+     median (established games) and the upper-tail growth slopes of
+     eligible games sorts the week into none / quiet / normal / viral.
+  2. Per game: a bucketed physical Ridge model (new / grow / flat) predicts
+     the log 30-day visit multiplier; that becomes a z-score against the
+     remaining gap to 100k visits, and a small L2 logistic model calibrates
+     it into a breakout probability. Single-day spikers and games older
+     than 55 days are hard-filtered (they never break out in the data).
+  3. Pick count: an exact bitmask DP over the top 10 candidates plus a
+     Poisson tail for the rest picks the k that maximizes expected hidden
+     points across the 0.2 / 0.4 / 0.6 bars; quiet weeks cap k at 2.
 
-Reads one snapshot JSON from /input/<id>.in (or a path given on the command
-line) and writes {"ranked": [...]} to /output/<id>.out.  Deterministic:
-no randomness, no clock, no network; standard library only.
+Reads a snapshot from /input (or argv / env) and writes {"ranked": [...]}
+to /output. Pure standard library, deterministic, no network, no clock.
 """
 
 import json
@@ -38,220 +22,285 @@ import math
 import os
 import sys
 
-# rank weights: a correct pick at rank i (1-based) earns 1/log2(i+1)
-W = [1.0 / math.log2(i + 1) for i in range(1, 11)]
+ELIGIBLE_LIMIT = 25000
+BREAKOUT_TARGET = 100000.0
+QUIET_MAX_K = 2
+REG_RANGE = {"quiet": (2, 4), "normal": (4, 8), "viral": (11, 18)}
+WEIGHTS = [1.0 / math.log2(i + 2) for i in range(10)]
+CUM_W = [sum(WEIGHTS[:k]) for k in range(11)]
 
-# logistic model, fitted on the 12 practice snapshots (see module docstring).
-# feature order: log cov, log cov2, growth, sess/10, fav*5, young,
-# young*sess/10, fav<0.03, sess<6
-INTERCEPT = {"quiet": -1.322, "normal": -0.828, "viral": 0.04}
-COEF = [1.3556, 0.3395, 0.1099, 0.4612, 0.3634, -0.0219, 0.3545, -0.8032, -0.4582]
+# Fitted on the 12 practice snapshots (standardized Ridge lam=15 per bucket,
+# 7-dim L2 logistic calibration lam=2, both on non-filtered eligible games).
+PARAMS = {
+    "reg": {
+        "none": [[-0.025495, 0.040986, 0.05447], [0.004, 0.012, 0.012]],
+        "quiet": [[-0.010658, 0.090848, 0.106182], [0.004, 0.012, 0.012]],
+        "normal": [[-0.001192, 0.14301, 0.160145], [0.004, 0.012, 0.012]],
+        "viral": [[0.024849, 0.207893, 0.239359], [0.004, 0.012, 0.012]],
+    },
+    "grow": [-0.7981412668034932,
+             [1.6761708370369435, 0.8198262395206242, 5.8534357817694005,
+              0.2746496299575213, 1.0402151918092166, 0.09804186830676359,
+              0.0016133670707628811, 0.08425364615845282, 4.138250514246901,
+              1.2320551476087385, 1.8697820807802412, 0.04638165969968337,
+              0.05236072890752128],
+             0.4688626380696982],
+    "new": [0.0501712427247258,
+            [1.6118625142516232, 3.5374278798371597, 0.41694856453362616,
+             0.1472841879026246, 0.23822262693381036, -0.14465310945309962,
+             -0.552247806179577, 2.741750420730637, 2.7828798347198647,
+             0.46015936629608745, -0.031252352143312206],
+            0.8080556786355485],
+    "flat": [0.004410600216982641,
+            [3.24586642880534, 5.5421850739726155, 0.23459774845365663,
+             8.741315922583285, -0.1653726247539284, -0.04593527257642898],
+            0.5123861045135513],
+    "cal": [-0.5751609067777524,
+            [1.2493336363499177, -0.30558168597245106, 0.5127621673970344,
+             0.4822427178693784, 0.9135105632522301, -1.0045966911967503,
+             0.2276394112118264]],
+}
 
-# regime drift thresholds (platform last-3-days / first-3-days totals)
-NONE_BIG = 0.93    # established-games drift below this: nothing breaks out
-VIRAL_BIG = 1.18   # established-games drift above this: viral week
-NORMAL_PLAT = 1.285  # all-games drift above this (and not viral): normal week
 
-SPIKE_JUMP = 3.0   # one day >= 3x the previous day: a spike that fades
-FADER_AGE = 14     # young launch fader: age <= 14 ...
-FADER_FIRST = 1500  # ... with a first day at or above this level
-BREAKOUT_TARGET = 100000
-ELIGIBLE_BELOW = 25000
-
-
-def loglin_slope(ys):
-    """Slope per day of log(visits) over the given daily counts."""
+def ols(ys):
+    """OLS slope, fitted last value and Sxx for values over 0..n-1."""
     n = len(ys)
     if n < 2:
+        return 0.0, (ys[-1] if n else 0.0), 0.0
+    xm = (n - 1) * 0.5
+    ym = sum(ys) / n
+    sxx = sum((i - xm) ** 2 for i in range(n))
+    if sxx <= 0.0:
+        return 0.0, ym, 0.0
+    slope = sum((i - xm) * (ys[i] - ym) for i in range(n)) / sxx
+    return slope, ym + slope * (n - 1 - xm), sxx
+
+
+def quantile(vals, q):
+    """Linear-interpolated quantile of a list of floats."""
+    s = sorted(vals)
+    n = len(s)
+    if n == 0:
         return 0.0
-    xs = list(range(n))
-    mx = sum(xs) / n
-    ly = [math.log(max(1.0, y)) for y in ys]
-    my = sum(ly) / n
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0.0:
-        return 0.0
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ly)) / den
+    if n == 1:
+        return s[0]
+    pos = q * (n - 1)
+    lo = int(pos)
+    hi = min(lo + 1, n - 1)
+    return s[lo] + (pos - lo) * (s[hi] - s[lo])
 
 
-def project(level, growth, days=30, grow_days=10, cap_mult=4.0):
-    """Visits over the next `days` days from `level`, growing at `growth`
-    per day for `grow_days` days (capped at cap_mult * level), then flat."""
-    total = 0.0
-    rate = level
-    cap = level * cap_mult
-    for t in range(days):
-        total += rate
-        if t < grow_days:
-            nxt = rate * math.exp(growth)
-            rate = nxt if nxt < cap else cap
-    return total
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
 
 
-def game_features(g):
-    """Feature dict for one game record."""
-    dv = g["daily_visits"]
-    visits = g["visits"]
-    nz = [x for x in dv if x > 0]
-    n = len(nz)
-    # biggest single-day multiplicative jump (from a positive previous day)
-    jump = 0.0
-    for i in range(1, len(dv)):
-        if dv[i - 1] > 0 and dv[i] > 0:
-            r = dv[i] / dv[i - 1]
-            if r > jump:
-                jump = r
-    # robust recent level: mean of the last three non-zero days
-    last3 = nz[-3:] if n >= 3 else nz
-    base = sum(last3) / len(last3) if last3 else 0.0
-    # growth rate: log ratio of the two halves of the observed history
-    if n >= 4:
-        h = n // 2
-        m1 = sum(nz[:h]) / h
-        m2 = sum(nz[h:]) / (n - h)
-        dist = (n - 1) / 2.0
-        growth = math.log(m2 / m1) / dist if m1 > 0 and m2 > 0 else 0.0
-    else:
-        growth = 0.0
-    growth = max(-0.15, min(0.15, growth))
-    need = BREAKOUT_TARGET - visits
-    cov = project(base, growth) / need if need > 0 else 0.0
-    # second projection: log-linear fit over the last seven days
-    pts = nz[-7:]
-    g7 = loglin_slope(pts)
-    if len(pts) >= 3:
-        mid = (len(pts) - 1) / 2.0
-        ly = [math.log(max(1.0, y)) for y in pts]
-        my = sum(ly) / len(ly)
-        level_fit = math.exp(my + g7 * ((len(pts) - 1) - mid))
-    else:
-        level_fit = pts[-1] if pts else 0.0
-    g7c = max(-0.15, min(0.30, g7))
-    cov2 = project(level_fit, g7c) / need if need > 0 else 0.0
-    fav = g["favorites"] / visits if visits else 0.0
+def snapshot_features(games):
+    """Platform drift median and eligible-game upper-tail slopes."""
+    established = []
+    eligible = []
+    for g in games:
+        nz = [float(v) for v in g["daily_visits"] if v > 0]
+        if len(nz) < 6:
+            continue
+        if max(nz[i + 1] / nz[i] for i in range(len(nz) - 1)) >= 3.0:
+            continue
+        slope, _, _ = ols([math.log(v) for v in nz])
+        if g["visits"] >= ELIGIBLE_LIMIT:
+            established.append(slope)
+        else:
+            eligible.append(slope)
+    if len(established) < 5 or len(eligible) < 10:
+        return {"d_plat": 0.0, "q95": 0.15, "q98": 0.18, "is_small": True}
     return {
-        "id": g["id"],
-        "nz": n,
-        "age": g["days_since_release"],
-        "sess": g["avg_session_min"],
-        "fav": fav,
-        "growth": growth,
-        "jump": jump,
-        "first_nz": nz[0] if nz else 0,
-        "cov": cov,
-        "cov2": cov2,
+        "d_plat": quantile(established, 0.5),
+        "q95": quantile(eligible, 0.95),
+        "q98": quantile(eligible, 0.98),
+        "is_small": False,
     }
 
 
-def regime_of(games):
-    """Classify the week's regime from platform drift ratios."""
-    L = len(games[0]["daily_visits"])
-    days = [sum(g["daily_visits"][d] for g in games) for d in range(L)]
-    first = sum(days[:3]) / 3.0
-    last = sum(days[-3:]) / 3.0
-    plat = last / first if first > 0 else 1.0
-    big = [g for g in games if g["visits"] >= ELIGIBLE_BELOW]
-    if big:
-        bdays = [sum(g["daily_visits"][d] for g in big) for d in range(L)]
-        bfirst = sum(bdays[:3]) / 3.0
-        blast = sum(bdays[-3:]) / 3.0
-        bigr = blast / bfirst if bfirst > 0 else plat
+def regime_posterior(stats):
+    """Posterior over the four weekly regimes."""
+    if stats["is_small"]:
+        return {"none": 0.0, "quiet": 0.2, "normal": 0.6, "viral": 0.2}
+    x = (stats["d_plat"], stats["q95"], stats["q98"])
+    logp = {}
+    for reg, (mu, sd) in PARAMS["reg"].items():
+        quad = sum(((x[i] - mu[i]) / sd[i]) ** 2 for i in range(3))
+        norm = sum(math.log(sd[i]) for i in range(3))
+        logp[reg] = -0.5 * quad - norm
+    top = max(logp.values())
+    exps = {r: math.exp(v - top) for r, v in logp.items()}
+    total = sum(exps.values())
+    return {r: v / total for r, v in exps.items()}
+
+
+def game_probability(g, stats):
+    """Calibrated breakout probability for one eligible game."""
+    dv = [float(v) for v in g["daily_visits"]]
+    nz = [v for v in dv if v > 0.0]
+    n_nz = len(nz)
+    age = int(g["days_since_release"])
+    vis = float(g["visits"])
+    fav_r = g["favorites"] / max(1.0, vis)
+    sess = float(g["avg_session_min"])
+    dv0 = nz[0] if n_nz > 0 else 1.0
+    if n_nz >= 2:
+        log_nz = [math.log(v) for v in nz]
+        s_raw, last_log, sxx = ols(log_nz)
+        max_jump = max(nz[i + 1] / nz[i] for i in range(n_nz - 1))
+        first_over_med = nz[0] / max(1.0, quantile(nz, 0.5)) if n_nz >= 5 else 1.0
     else:
-        bigr = plat
-    if bigr < NONE_BIG:
-        return "none"
-    if bigr > VIRAL_BIG:
-        return "viral"
-    if plat > NORMAL_PLAT:
-        return "normal"
-    return "quiet"
+        s_raw = 0.0
+        last_log = math.log(max(1.0, nz[-1])) if n_nz == 1 else 0.0
+        sxx = 0.0
+        max_jump = 1.0
+        first_over_med = 1.0
+    # Hard filters: spikes and old launches never break out in the data.
+    if max_jump >= 2.8 or (first_over_med >= 3.0 and n_nz >= 5) or age > 55:
+        return 1e-5
+    d_plat = stats["d_plat"]
+    shrink = sxx / (sxx + 2.5)
+    s_shrunk = shrink * s_raw + (1.0 - shrink) * d_plat
+    s_rel = s_shrunk - d_plat
+    s_pos = max(0.0, s_rel)
+    s_neg = min(0.0, s_rel)
+    sum14 = sum(dv)
+    if age > 14:
+        avg_pre = max(1.0, (vis - sum14) / (age - 14))
+        pre_ratio = math.log(max(1.0, sum14 / max(1, len(dv))) / avg_pre)
+    else:
+        pre_ratio = 0.0
+    log_fav_cap = math.log(min(fav_r, 0.095) + 0.005)
+    log_sess_cap = math.log(min(sess, 22.0) + 1.0)
+    q_fav = (log_fav_cap - math.log(0.015)) / (math.log(0.10) - math.log(0.015))
+    q_sess = (log_sess_cap - math.log(4.0)) / (math.log(23.0) - math.log(4.0))
+    q_ret = 0.5 * min(1.0, max(-0.3, q_fav)) + 0.5 * min(1.0, max(-0.3, q_sess))
+    log_need = math.log(max(1.0, BREAKOUT_TARGET - vis))
+    launch_hi = (1.0 if age <= 14 else 0.0) * max(0.0, math.log(dv0 / 1000.0))
+    is_age1 = 1.0 if age == 1 else 0.0
+    q98 = stats["q98"]
+    if age <= 5:
+        bucket = "new"
+        xv = [s_shrunk, s_pos * q_ret, q_ret, log_fav_cap, log_sess_cap,
+              math.log(dv0), launch_hi, d_plat, q98, is_age1, float(age)]
+    elif (s_raw - d_plat) > 0.03:
+        bucket = "grow"
+        xv = [s_pos, s_raw, s_pos * q_ret, s_pos * log_fav_cap,
+              s_pos * log_sess_cap, q_ret, log_fav_cap, log_sess_cap,
+              d_plat, q98, launch_hi, pre_ratio, math.log(age + 1.0)]
+    else:
+        bucket = "flat"
+        xv = [s_rel, s_neg, q_ret, d_plat, launch_hi, pre_ratio]
+    bias, coef, sig = PARAMS[bucket]
+    y_mult = bias + dot(coef, xv)
+    z = (math.log(30.0) + last_log + y_mult - log_need) / sig
+    cal_b, cal_c = PARAMS["cal"]
+    zf = [z, 1.0 if bucket == "new" else 0.0, 1.0 if bucket == "flat" else 0.0,
+          is_age1, q_ret, launch_hi, d_plat]
+    logit = max(-30.0, min(30.0, cal_b + dot(cal_c, zf)))
+    return 1.0 / (1.0 + math.exp(-logit))
 
 
-def breakout_prob(f, regime):
-    """P(breakout) for one game in the given regime; 0 in a none week."""
-    if regime == "none":
-        return 0.0
-    young = 1.0 if f["nz"] <= 4 else 0.0
-    cov = min(max(f["cov"], 0.01), 3.0)
-    cov2 = min(max(f["cov2"], 0.01), 3.0)
-    sess = min(f["sess"], 25.0)
-    fav = min(f["fav"], 0.12)
-    x = [math.log(cov), math.log(cov2), f["growth"], sess / 10.0,
-         fav * 5.0, young, young * sess / 10.0,
-         1.0 if f["fav"] < 0.03 else 0.0,
-         1.0 if f["sess"] < 6.0 else 0.0]
-    z = INTERCEPT[regime]
-    for a, b in zip(COEF, x):
-        z += a * b
-    z = max(-30.0, min(30.0, z))
-    p = 1.0 / (1.0 + math.exp(-z))
-    return p * p
+def _bars(score):
+    """How many of the 0.2 / 0.4 / 0.6 bars a score clears."""
+    return ((1.0 if score >= 0.2 - 1e-9 else 0.0)
+            + (1.0 if score >= 0.4 - 1e-9 else 0.0)
+            + (1.0 if score >= 0.6 - 1e-9 else 0.0))
 
 
-def tdist(regime):
-    """Distribution over the number of breakouts for a regime."""
-    if regime == "none":
-        return {0: 1.0}
-    if regime == "quiet":
-        return {t: 1.0 / 3 for t in (2, 3, 4)}
-    if regime == "normal":
-        return {t: 1.0 / 5 for t in (4, 5, 6, 7, 8)}
-    return {t: 1.0 / 8 for t in range(11, 19)}
-
-
-def best_k(probs, regime):
-    """Prefix length 0..10 maximising expected score under tdist."""
-    dist = tdist(regime)
-    cum = [0.0]
-    for i in range(10):
-        cum.append(cum[-1] + W[i])
-    best = 0
-    best_e = dist.get(0, 0.0)
-    num = 0.0
-    for k in range(1, 11):
-        if k > len(probs):
-            break
-        num += probs[k - 1] * W[k - 1]
-        e = 0.0
-        for t, pt in dist.items():
-            d = cum[max(k, min(t, 10))]
-            e += pt * num / d
-        if e > best_e:
-            best_e = e
-            best = k
-    return best
+def pick_count(cands, probs, reg_p):
+    """Choose k (how many of the top-ranked to list) by expected points."""
+    if reg_p["none"] > 0.5 or not cands:
+        return []
+    order = sorted(range(len(cands)), key=lambda i: (-probs[i], cands[i]["id"]))
+    top_ids = [cands[i]["id"] for i in order[:10]]
+    p = [min(1.0 - 1e-6, max(1e-6, probs[i])) for i in order[:10]]
+    rest_mean = sum(probs[i] for i in order[10:])
+    K = len(top_ids)
+    max_k = min(K, QUIET_MAX_K) if reg_p["quiet"] > 0.5 else K
+    # Enumerate every breakout subset of the top K: its probability, its
+    # hit count, and the cumulative rank-weight gained by each prefix.
+    n_masks = 1 << K
+    mask_prob = [0.0] * n_masks
+    hits = [0] * n_masks
+    gain = [[0.0] * K for _ in range(n_masks)]
+    for m in range(n_masks):
+        pr = 1.0
+        h = 0
+        g = 0.0
+        for j in range(K):
+            if (m >> j) & 1:
+                pr *= p[j]
+                h += 1
+                g += WEIGHTS[j]
+            else:
+                pr *= 1.0 - p[j]
+            gain[m][j] = g
+        mask_prob[m] = pr
+        hits[m] = h
+    # Poisson tail for breakouts among the candidates past the top 10.
+    p_non_none = max(1e-9, 1.0 - reg_p["none"])
+    rm = max(0.05, rest_mean)
+    pois = [math.exp(-rm) * (rm ** r) / math.factorial(r) for r in range(13)]
+    ps = sum(pois)
+    pois = [v / ps for v in pois]
+    # Empty list scores 5 points exactly when the week is a none week.
+    best_k = 0
+    best_val = reg_p["none"] * 5.0
+    for k in range(1, max_k + 1):
+        val_nn = 0.0
+        for reg, (lo, hi) in REG_RANGE.items():
+            rw = reg_p[reg] / p_non_none
+            if rw < 1e-4:
+                continue
+            if lo >= 10:
+                # Viral: total breakouts always exceed 10, so the
+                # denominator is fixed at CUM_W[10] and no tail is needed.
+                den = CUM_W[10]
+                ev = 0.0
+                for m in range(n_masks):
+                    ev += mask_prob[m] * _bars(gain[m][k - 1] / den)
+                val_nn += rw * ev * 2.0
+            else:
+                ev_reg = 0.0
+                for r, pr_r in enumerate(pois):
+                    if pr_r < 1e-5:
+                        continue
+                    ev_r = 0.0
+                    for m in range(n_masks):
+                        total = min(hi, max(lo, hits[m] + r))
+                        den = CUM_W[max(k, min(total, 10))]
+                        ev_r += mask_prob[m] * _bars(gain[m][k - 1] / den)
+                    ev_reg += pr_r * ev_r * 2.0
+                val_nn += rw * ev_reg
+        total_val = (1.0 - reg_p["none"]) * val_nn
+        if total_val > best_val:
+            best_val = total_val
+            best_k = k
+    return top_ids[:best_k]
 
 
 def solve(snapshot):
-    games = snapshot["games"]
-    regime = regime_of(games)
-    cands = []
-    for g in games:
-        if g["visits"] >= ELIGIBLE_BELOW:
-            continue
-        f = game_features(g)
-        if f["jump"] >= SPIKE_JUMP:
-            continue
-        if f["age"] <= FADER_AGE and f["first_nz"] >= FADER_FIRST:
-            continue
-        p = breakout_prob(f, regime)
-        cands.append((p, f["id"]))
-    # highest probability first; id breaks ties deterministically
-    cands.sort(key=lambda t: (-t[0], t[1]))
-    probs = [p for p, _ in cands]
-    k = best_k(probs, regime)
-    return {"ranked": [gid for _, gid in cands[:k]]}
+    games = snapshot.get("games", [])
+    if not games:
+        return []
+    stats = snapshot_features(games)
+    reg_p = regime_posterior(stats)
+    cands = [g for g in games if g["visits"] < ELIGIBLE_LIMIT]
+    probs = [game_probability(g, stats) for g in cands]
+    return pick_count(cands, probs, reg_p)
 
 
-def run(in_path, out_path):
+def run_file(in_path, out_path):
     with open(in_path, "r", encoding="utf-8") as fh:
         snapshot = json.load(fh)
-    answer = solve(snapshot)
+    picks = solve(snapshot)
     parent = os.path.dirname(out_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:
-        json.dump(answer, fh)
+        json.dump({"ranked": picks}, fh, separators=(",", ":"))
         fh.write("\n")
 
 
@@ -260,20 +309,20 @@ def main(argv):
         src, dst = argv[1], argv[2]
     elif len(argv) == 2:
         src = argv[1]
-        if os.path.isdir(src):
-            dst = "/output"
-        else:
-            dst = os.path.join("/output",
-                               os.path.basename(src)[:-3] + ".out")
+        dst = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+        if not os.path.isdir(src):
+            dst = os.path.join(dst, os.path.basename(src)[:-3] + ".out")
     else:
-        src, dst = "/input", "/output"
+        src = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+        dst = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     if os.path.isdir(src):
-        names = sorted(n for n in os.listdir(src) if n.endswith(".in"))
-        for name in names:
-            run(os.path.join(src, name),
-                os.path.join(dst, name[:-3] + ".out"))
+        os.makedirs(dst, exist_ok=True)
+        for name in sorted(os.listdir(src)):
+            if name.endswith(".in"):
+                run_file(os.path.join(src, name),
+                         os.path.join(dst, name[:-3] + ".out"))
     else:
-        run(src, dst)
+        run_file(src, dst)
 
 
 if __name__ == "__main__":
