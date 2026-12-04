@@ -1,4 +1,4 @@
-"""Roblox Undervisited Radar -- v2 (pure stdlib, Python 3.13).
+"""Roblox Undervisited Radar — v2 (pure stdlib, Python 3.13).
 
 Pipeline (fitted on the 12 public practice snapshots with standardized-feature
 physical Ridge + L2 logistic calibration + expected-hidden-points DP):
@@ -34,52 +34,27 @@ REG_RANGE = {"quiet": (2, 4), "normal": (4, 8), "viral": (11, 18)}
 ELIGIBLE_LIMIT = 25000
 BREAKOUT_TARGET = 100000.0
 QUIET_MAX_K = 2
+# pre_ratio is unbounded below for games that launched big and faded hard
+# (down to about -5); a linear model extrapolates that into a large spurious
+# y_mult boost. Winsorize it so faded launch games are not scored as
+# breakout candidates.
+PRE_RATIO_LO = -1.5
+PRE_RATIO_HI = 1.5
 
-# Fitted on the 12 practice snapshots (standardized Ridge lam=15, logistic lam=2).
-# Regime stds are floored at [0.004, 0.012, 0.012]: each regime's std is estimated
-# from only 3 snapshots, which understates the true spread; the floor keeps the
-# Gaussian NB from growing overconfident on a hidden snapshot whose stats sit
-# slightly off its regime mean. Practice scores are unchanged by the floor.
+# Fitted on the 12 public practice snapshots (standardized Ridge lam=5,
+# 7-dim L2 logistic lam=2, non-filtered eligible games only, 1,356 rows).
+# pre_ratio winsorized to [-1.5, 1.5] (see PRE_RATIO_LO/HI).
 PARAMS = {
     "reg": {
-        "none": [[-0.025495398757030052, 0.04098604925851224, 0.05446988720617313],
-                 [0.004, 0.012, 0.012]],
-        "quiet": [[-0.010658283695399349, 0.09084793784469754, 0.10618166599510799],
-                  [0.004, 0.012, 0.012]],
-        "normal": [[-0.0011921576427523454, 0.1430100725162026, 0.16014493118999806],
-                   [0.004, 0.012, 0.012]],
-        "viral": [[0.024849482844377917, 0.2078930476479186, 0.23935943983207106],
-                  [0.004, 0.012, 0.012]],
+        "none": [[-0.025495398757030052, 0.04098604925851224, 0.05446988720617313], [0.002, 0.002949595399770752, 0.002]],
+        "quiet": [[-0.010658283695399349, 0.09084793784469754, 0.10618166599510799], [0.003843348343109015, 0.010834111205579202, 0.0060879766954106814]],
+        "normal": [[-0.0011921576427523454, 0.1430100725162026, 0.16014493118999806], [0.002, 0.008992876852577271, 0.003558793679320327]],
+        "viral": [[0.024849482844377917, 0.2078930476479186, 0.23935943983207106], [0.002, 0.004161079456871814, 0.0075434236386077574]],
     },
-    "grow": [
-        -0.7981412668034804,
-        [1.6761708370370736, 0.8198262395205356, 5.853435781769265,
-         0.27464962995756403, 1.0402151918092832, 0.0980418683067472,
-         0.0016133670707656823, 0.08425364615845528, 4.138250514246966,
-         1.2320551476087516, 1.8697820807802017, 0.046381659699683525,
-         0.05236072890752093],
-        0.4688626380696981,
-    ],
-    "new": [
-        0.05017124272472247,
-        [1.6118625142516134, 3.5374278798371876, 0.41694856453362145,
-         0.14728418790262518, 0.238222626933812, -0.14465310945309973,
-         -0.5522478061795768, 2.7417504207305448, 2.782879834719897,
-         0.46015936629608717, -0.03125235214331263],
-        0.8080556786355485,
-    ],
-    "flat": [
-        0.004410600216982252,
-        [3.245866428805301, 5.5421850739726395, 0.23459774845365639,
-         8.74131592258329, -0.16537262475392955, -0.04593527257642838],
-        0.5123861045135513,
-    ],
-    "cal": [
-        -0.5751609067777472,
-        [1.2493336363499228, -0.3055816859724475, 0.5127621673970398,
-         0.4822427178693774, 0.9135105632522313, -1.0045966911967512,
-         0.22763941121182535],
-    ],
+    "grow": [-1.531611826004172, [3.1372816320723835, -0.2417145471291349, 7.411038234408452, 0.5681606958937051, 0.6660553077711902, -0.01892904733061903, -0.09908030316662554, 0.06869259712566125, 1.7318601911718154, 1.3136393076985615, 0.783029691166559, -0.31525968940251475, 0.4138815908641077], 0.45110591114832066],
+    "new": [-0.2368506284641415, [0.7645475160372766, 3.9969221187040724, 0.40528859745581197, 0.1313230464862522, 0.2418352358968928, -0.13874190932294792, -0.46433851663256454, -0.9463629404092626, 3.780920576411933, 0.48621498213304004, 0.02910392126377702], 0.7457676853743398],
+    "flat": [0.7780008337403063, [0.16318952830338238, 6.339245099601453, 0.14396470975415965, 0.4420221379942585, -0.39612540226570636, -0.5832485631856376], 0.4961815668534663],
+    "cal": [-1.1570348502789052, [1.2672616687097926, 0.02508232282185377, -0.21886284871435746, 0.5995683359899636, 1.1679582367400632, -1.1834416514184471, 0.2899118854540795]],
 }
 
 
@@ -156,8 +131,12 @@ def regime_probs(snap):
     return {r: v / total for r, v in exps.items()}
 
 
-def score_game(g, snap):
-    """Calibrated breakout probability for one eligible game."""
+def game_features(g, snap):
+    """All per-game features for one eligible game.
+
+    Pure function of the game record and the snapshot stats; does not depend
+    on PARAMS, so the fitting script can import and reuse it.
+    """
     dv = [float(v) for v in g["daily_visits"]]
     nz = [v for v in dv if v > 0.0]
     n_nz = len(nz)
@@ -166,6 +145,7 @@ def score_game(g, snap):
     fav_r = g["favorites"] / max(1.0, vis)
     sess = float(g["avg_session_min"])
     dv0 = nz[0] if n_nz > 0 else 1.0
+
     if n_nz >= 2:
         log_nz = [math.log(v) for v in nz]
         s_raw, last_log, sxx = linreg(log_nz)
@@ -177,30 +157,35 @@ def score_game(g, snap):
         sxx = 0.0
         max_jump = 1.0
         first_over_med = 1.0
+
     is_spike = max_jump >= 2.8 or (first_over_med >= 3.0 and n_nz >= 5)
-    if is_spike or age > 55:
-        return 1e-5
+
     d_plat = snap["d_plat"]
     sw = sxx / (sxx + 2.5)
     s_shrunk = sw * s_raw + (1.0 - sw) * d_plat
     s_rel = s_shrunk - d_plat
     s_pos = max(0.0, s_rel)
     s_neg = min(0.0, s_rel)
+
     sum14 = sum(dv)
     if age > 14:
         avg_pre = max(1.0, (vis - sum14) / (age - 14))
         pre_ratio = math.log(max(1.0, sum14 / max(1, len(dv))) / avg_pre)
     else:
         pre_ratio = 0.0
+    pre_ratio = min(PRE_RATIO_HI, max(PRE_RATIO_LO, pre_ratio))
+
     log_fav_cap = math.log(min(fav_r, 0.095) + 0.005)
     log_sess_cap = math.log(min(sess, 22.0) + 1.0)
     q_fav = (log_fav_cap - math.log(0.015)) / (math.log(0.10) - math.log(0.015))
     q_sess = (log_sess_cap - math.log(4.0)) / (math.log(23.0) - math.log(4.0))
     q_ret = 0.5 * min(1.0, max(-0.3, q_fav)) + 0.5 * min(1.0, max(-0.3, q_sess))
+
     log_need = math.log(max(1.0, BREAKOUT_TARGET - vis))
     launch_hi = (1.0 if age <= 14 else 0.0) * max(0.0, math.log(dv0 / 1000.0))
     is_age1 = 1.0 if age == 1 else 0.0
     q98 = snap["q98"]
+
     if age <= 5:
         bucket = "new"
         xv = [
@@ -217,18 +202,53 @@ def score_game(g, snap):
     else:
         bucket = "flat"
         xv = [s_rel, s_neg, q_ret, d_plat, launch_hi, pre_ratio]
-    bias, coef, sig = PARAMS[bucket]
-    y_mult = bias + dot(coef, xv)
-    z_score = (math.log(30.0) + last_log + y_mult - log_need) / sig
+
+    return {
+        "age": age,
+        "vis": vis,
+        "dv0": dv0,
+        "s_raw": s_raw,
+        "s_shrunk": s_shrunk,
+        "s_rel": s_rel,
+        "s_pos": s_pos,
+        "s_neg": s_neg,
+        "q_ret": q_ret,
+        "log_fav_cap": log_fav_cap,
+        "log_sess_cap": log_sess_cap,
+        "launch_hi": launch_hi,
+        "pre_ratio": pre_ratio,
+        "d_plat": d_plat,
+        "q98": q98,
+        "is_age1": is_age1,
+        "last_log": last_log,
+        "log_need": log_need,
+        "is_spike": is_spike,
+        "bucket": bucket,
+        "xv": xv,
+        "is_new": 1.0 if bucket == "new" else 0.0,
+        "is_flat": 1.0 if bucket == "flat" else 0.0,
+    }
+
+
+def score_game(g, snap):
+    """Calibrated breakout probability for one eligible game."""
+    f = game_features(g, snap)
+    if f["is_spike"] or f["age"] > 55:
+        return 1e-5
+
+    bias, coef, sig = PARAMS[f["bucket"]]
+    y_mult = bias + dot(coef, f["xv"])
+    z_score = (math.log(30.0) + f["last_log"] + y_mult - f["log_need"]) / sig
+
     cal_b, cal_c = PARAMS["cal"]
     zf = [
         z_score,
-        1.0 if bucket == "new" else 0.0,
-        1.0 if bucket == "flat" else 0.0,
-        is_age1,
-        q_ret,
-        launch_hi,
-        d_plat,
+        f["is_new"],
+        f["is_flat"],
+        f["is_age1"],
+        f["q_ret"],
+        f["launch_hi"],
+        f["d_plat"],
     ]
     logit = max(-30.0, min(30.0, cal_b + dot(cal_c, zf)))
     return 1.0 / (1.0 + math.exp(-logit))
@@ -238,12 +258,14 @@ def choose_picks(cands, probs, reg_p):
     """Select top-k prefix maximizing expected hidden points (quiet capped at 2)."""
     if reg_p["none"] > 0.5 or not cands:
         return []
+
     order = sorted(range(len(cands)), key=lambda i: (-probs[i], cands[i]["id"]))
     top_ids = [cands[i]["id"] for i in order[:10]]
     p = [min(1.0 - 1e-6, max(1e-6, probs[i])) for i in order[:10]]
     rest_mean = sum(probs[i] for i in order[10:])
     K = len(top_ids)
     max_k = min(K, QUIET_MAX_K) if reg_p["quiet"] > 0.5 else K
+
     n_masks = 1 << K
     mask_prob = [0.0] * n_masks
     hits = [0] * n_masks
@@ -262,11 +284,13 @@ def choose_picks(cands, probs, reg_p):
             cum_gain[m][j] = g
         mask_prob[m] = pr
         hits[m] = h
+
     p_non_none = max(1e-9, 1.0 - reg_p["none"])
     rm = max(0.05, rest_mean)
     pois = [math.exp(-rm) * (rm ** r) / math.factorial(r) for r in range(13)]
     ps = sum(pois)
     pois = [v / ps for v in pois]
+
     best_k = 0
     best_val = reg_p["none"] * 5.0
     for k in range(1, max_k + 1):
@@ -308,6 +332,7 @@ def choose_picks(cands, probs, reg_p):
         if total_val > best_val:
             best_val = total_val
             best_k = k
+
     return top_ids[:best_k]
 
 
@@ -345,6 +370,7 @@ def main(argv):
     else:
         src = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
         dst = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+
     if os.path.isdir(src):
         os.makedirs(dst, exist_ok=True)
         for name in sorted(os.listdir(src)):
