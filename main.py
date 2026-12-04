@@ -1,20 +1,26 @@
-"""Undervisited Radar v2: rank the next Roblox breakout.
+"""Roblox Undervisited Radar -- v2 (pure stdlib, Python 3.13).
 
-How it works (fitted on the 12 public practice snapshots):
-  1. Regime: a Gaussian naive-Bayes classifier over the platform drift
-     median (established games) and the upper-tail growth slopes of
-     eligible games sorts the week into none / quiet / normal / viral.
-  2. Per game: a bucketed physical Ridge model (new / grow / flat) predicts
-     the log 30-day visit multiplier; that becomes a z-score against the
-     remaining gap to 100k visits, and a small L2 logistic model calibrates
-     it into a breakout probability. Single-day spikers and games older
-     than 55 days are hard-filtered (they never break out in the data).
-  3. Pick count: an exact bitmask DP over the top 10 candidates plus a
-     Poisson tail for the rest picks the k that maximizes expected hidden
-     points across the 0.2 / 0.4 / 0.6 bars; quiet weeks cap k at 2.
+Pipeline (fitted on the 12 public practice snapshots with standardized-feature
+physical Ridge + L2 logistic calibration + expected-hidden-points DP):
+  1. Snapshot regime classification: Gaussian Naive Bayes over established-game
+     median log-slope (d_plat) and eligible-game upper tail slopes (q95, q98)
+     separating none / quiet (2-4) / normal (4-8) / viral (11-18).
+  2. Per-game breakout probability:
+     - Hard filters (EDA-verified 0% breakout): single-day spikes
+       (max_jump >= 2.8 or first_over_med >= 3.0 with >= 5 active days) and
+       age > 55.
+     - Bucketed physical Ridge regression (new: age <= 5; grow: age >= 6 and
+       s_raw - d_plat > 0.03; flat: rest) predicting log 30-day multiplier
+       y_mult = log(future_30 / (30 * exp(last_log))), turned into a z-score
+       against the remaining gap to 100,000 visits.
+     - 7-feature L2-regularized logistic calibration into breakout probability.
+  3. Pick-count selection: exact bitmask DP over the top 10 candidates plus a
+     Poisson tail for the rest, maximizing expected hidden points across the
+     0.2 / 0.4 / 0.6 scoring bars, with a quiet-week cap (k <= 2).
 
-Reads a snapshot from /input (or argv / env) and writes {"ranked": [...]}
-to /output. Pure standard library, deterministic, no network, no clock.
+Reads *.in snapshots from /input (or MAKEFUN_INPUT_DIR / CLI arg) and writes
+{"ranked": [...]} to /output (or MAKEFUN_OUTPUT_DIR / CLI arg). Deterministic,
+no external libraries, no network, no clock.
 """
 
 import json
@@ -22,48 +28,63 @@ import math
 import os
 import sys
 
+WEIGHTS = [1.0 / math.log2(i + 2) for i in range(10)]
+CUM_W = [sum(WEIGHTS[:k]) for k in range(11)]
+REG_RANGE = {"quiet": (2, 4), "normal": (4, 8), "viral": (11, 18)}
 ELIGIBLE_LIMIT = 25000
 BREAKOUT_TARGET = 100000.0
 QUIET_MAX_K = 2
-REG_RANGE = {"quiet": (2, 4), "normal": (4, 8), "viral": (11, 18)}
-WEIGHTS = [1.0 / math.log2(i + 2) for i in range(10)]
-CUM_W = [sum(WEIGHTS[:k]) for k in range(11)]
 
-# Fitted on the 12 practice snapshots (standardized Ridge lam=15 per bucket,
-# 7-dim L2 logistic calibration lam=2, both on non-filtered eligible games).
+# Fitted on the 12 practice snapshots (standardized Ridge lam=15, logistic lam=2).
+# Regime stds are floored at [0.004, 0.012, 0.012]: each regime's std is estimated
+# from only 3 snapshots, which understates the true spread; the floor keeps the
+# Gaussian NB from growing overconfident on a hidden snapshot whose stats sit
+# slightly off its regime mean. Practice scores are unchanged by the floor.
 PARAMS = {
     "reg": {
-        "none": [[-0.025495, 0.040986, 0.05447], [0.004, 0.012, 0.012]],
-        "quiet": [[-0.010658, 0.090848, 0.106182], [0.004, 0.012, 0.012]],
-        "normal": [[-0.001192, 0.14301, 0.160145], [0.004, 0.012, 0.012]],
-        "viral": [[0.024849, 0.207893, 0.239359], [0.004, 0.012, 0.012]],
+        "none": [[-0.025495398757030052, 0.04098604925851224, 0.05446988720617313],
+                 [0.004, 0.012, 0.012]],
+        "quiet": [[-0.010658283695399349, 0.09084793784469754, 0.10618166599510799],
+                  [0.004, 0.012, 0.012]],
+        "normal": [[-0.0011921576427523454, 0.1430100725162026, 0.16014493118999806],
+                   [0.004, 0.012, 0.012]],
+        "viral": [[0.024849482844377917, 0.2078930476479186, 0.23935943983207106],
+                  [0.004, 0.012, 0.012]],
     },
-    "grow": [-0.7981412668034932,
-             [1.6761708370369435, 0.8198262395206242, 5.8534357817694005,
-              0.2746496299575213, 1.0402151918092166, 0.09804186830676359,
-              0.0016133670707628811, 0.08425364615845282, 4.138250514246901,
-              1.2320551476087385, 1.8697820807802412, 0.04638165969968337,
-              0.05236072890752128],
-             0.4688626380696982],
-    "new": [0.0501712427247258,
-            [1.6118625142516232, 3.5374278798371597, 0.41694856453362616,
-             0.1472841879026246, 0.23822262693381036, -0.14465310945309962,
-             -0.552247806179577, 2.741750420730637, 2.7828798347198647,
-             0.46015936629608745, -0.031252352143312206],
-            0.8080556786355485],
-    "flat": [0.004410600216982641,
-            [3.24586642880534, 5.5421850739726155, 0.23459774845365663,
-             8.741315922583285, -0.1653726247539284, -0.04593527257642898],
-            0.5123861045135513],
-    "cal": [-0.5751609067777524,
-            [1.2493336363499177, -0.30558168597245106, 0.5127621673970344,
-             0.4822427178693784, 0.9135105632522301, -1.0045966911967503,
-             0.2276394112118264]],
+    "grow": [
+        -0.7981412668034804,
+        [1.6761708370370736, 0.8198262395205356, 5.853435781769265,
+         0.27464962995756403, 1.0402151918092832, 0.0980418683067472,
+         0.0016133670707656823, 0.08425364615845528, 4.138250514246966,
+         1.2320551476087516, 1.8697820807802017, 0.046381659699683525,
+         0.05236072890752093],
+        0.4688626380696981,
+    ],
+    "new": [
+        0.05017124272472247,
+        [1.6118625142516134, 3.5374278798371876, 0.41694856453362145,
+         0.14728418790262518, 0.238222626933812, -0.14465310945309973,
+         -0.5522478061795768, 2.7417504207305448, 2.782879834719897,
+         0.46015936629608717, -0.03125235214331263],
+        0.8080556786355485,
+    ],
+    "flat": [
+        0.004410600216982252,
+        [3.245866428805301, 5.5421850739726395, 0.23459774845365639,
+         8.74131592258329, -0.16537262475392955, -0.04593527257642838],
+        0.5123861045135513,
+    ],
+    "cal": [
+        -0.5751609067777472,
+        [1.2493336363499228, -0.3055816859724475, 0.5127621673970398,
+         0.4822427178693774, 0.9135105632522313, -1.0045966911967512,
+         0.22763941121182535],
+    ],
 }
 
 
-def ols(ys):
-    """OLS slope, fitted last value and Sxx for values over 0..n-1."""
+def linreg(ys):
+    """Ordinary least squares slope, fitted last value, and Sxx over 0..n-1."""
     n = len(ys)
     if n < 2:
         return 0.0, (ys[-1] if n else 0.0), 0.0
@@ -76,9 +97,9 @@ def ols(ys):
     return slope, ym + slope * (n - 1 - xm), sxx
 
 
-def quantile(vals, q):
-    """Linear-interpolated quantile of a list of floats."""
-    s = sorted(vals)
+def quantile(values, q):
+    """Linear-interpolated quantile over a list of floats."""
+    s = sorted(values)
     n = len(s)
     if n == 0:
         return 0.0
@@ -90,40 +111,40 @@ def quantile(vals, q):
     return s[lo] + (pos - lo) * (s[hi] - s[lo])
 
 
-def dot(a, b):
-    return sum(x * y for x, y in zip(a, b))
+def dot(weights, features):
+    return sum(w * x for w, x in zip(weights, features))
 
 
-def snapshot_features(games):
-    """Platform drift median and eligible-game upper-tail slopes."""
-    established = []
-    eligible = []
+def snapshot_stats(games):
+    """Platform drift median (established games) and upper-tail slopes (eligible)."""
+    est_slopes = []
+    elig_slopes = []
     for g in games:
         nz = [float(v) for v in g["daily_visits"] if v > 0]
         if len(nz) < 6:
             continue
         if max(nz[i + 1] / nz[i] for i in range(len(nz) - 1)) >= 3.0:
             continue
-        slope, _, _ = ols([math.log(v) for v in nz])
+        slope, _, _ = linreg([math.log(v) for v in nz])
         if g["visits"] >= ELIGIBLE_LIMIT:
-            established.append(slope)
+            est_slopes.append(slope)
         else:
-            eligible.append(slope)
-    if len(established) < 5 or len(eligible) < 10:
+            elig_slopes.append(slope)
+    if len(est_slopes) < 5 or len(elig_slopes) < 10:
         return {"d_plat": 0.0, "q95": 0.15, "q98": 0.18, "is_small": True}
     return {
-        "d_plat": quantile(established, 0.5),
-        "q95": quantile(eligible, 0.95),
-        "q98": quantile(eligible, 0.98),
+        "d_plat": quantile(est_slopes, 0.5),
+        "q95": quantile(elig_slopes, 0.95),
+        "q98": quantile(elig_slopes, 0.98),
         "is_small": False,
     }
 
 
-def regime_posterior(stats):
-    """Posterior over the four weekly regimes."""
-    if stats["is_small"]:
+def regime_probs(snap):
+    """Posterior probabilities over the four weekly regimes."""
+    if snap["is_small"]:
         return {"none": 0.0, "quiet": 0.2, "normal": 0.6, "viral": 0.2}
-    x = (stats["d_plat"], stats["q95"], stats["q98"])
+    x = (snap["d_plat"], snap["q95"], snap["q98"])
     logp = {}
     for reg, (mu, sd) in PARAMS["reg"].items():
         quad = sum(((x[i] - mu[i]) / sd[i]) ** 2 for i in range(3))
@@ -135,7 +156,7 @@ def regime_posterior(stats):
     return {r: v / total for r, v in exps.items()}
 
 
-def game_probability(g, stats):
+def score_game(g, snap):
     """Calibrated breakout probability for one eligible game."""
     dv = [float(v) for v in g["daily_visits"]]
     nz = [v for v in dv if v > 0.0]
@@ -147,7 +168,7 @@ def game_probability(g, stats):
     dv0 = nz[0] if n_nz > 0 else 1.0
     if n_nz >= 2:
         log_nz = [math.log(v) for v in nz]
-        s_raw, last_log, sxx = ols(log_nz)
+        s_raw, last_log, sxx = linreg(log_nz)
         max_jump = max(nz[i + 1] / nz[i] for i in range(n_nz - 1))
         first_over_med = nz[0] / max(1.0, quantile(nz, 0.5)) if n_nz >= 5 else 1.0
     else:
@@ -156,12 +177,12 @@ def game_probability(g, stats):
         sxx = 0.0
         max_jump = 1.0
         first_over_med = 1.0
-    # Hard filters: spikes and old launches never break out in the data.
-    if max_jump >= 2.8 or (first_over_med >= 3.0 and n_nz >= 5) or age > 55:
+    is_spike = max_jump >= 2.8 or (first_over_med >= 3.0 and n_nz >= 5)
+    if is_spike or age > 55:
         return 1e-5
-    d_plat = stats["d_plat"]
-    shrink = sxx / (sxx + 2.5)
-    s_shrunk = shrink * s_raw + (1.0 - shrink) * d_plat
+    d_plat = snap["d_plat"]
+    sw = sxx / (sxx + 2.5)
+    s_shrunk = sw * s_raw + (1.0 - sw) * d_plat
     s_rel = s_shrunk - d_plat
     s_pos = max(0.0, s_rel)
     s_neg = min(0.0, s_rel)
@@ -179,38 +200,42 @@ def game_probability(g, stats):
     log_need = math.log(max(1.0, BREAKOUT_TARGET - vis))
     launch_hi = (1.0 if age <= 14 else 0.0) * max(0.0, math.log(dv0 / 1000.0))
     is_age1 = 1.0 if age == 1 else 0.0
-    q98 = stats["q98"]
+    q98 = snap["q98"]
     if age <= 5:
         bucket = "new"
-        xv = [s_shrunk, s_pos * q_ret, q_ret, log_fav_cap, log_sess_cap,
-              math.log(dv0), launch_hi, d_plat, q98, is_age1, float(age)]
+        xv = [
+            s_shrunk, s_pos * q_ret, q_ret, log_fav_cap, log_sess_cap,
+            math.log(dv0), launch_hi, d_plat, q98, is_age1, float(age),
+        ]
     elif (s_raw - d_plat) > 0.03:
         bucket = "grow"
-        xv = [s_pos, s_raw, s_pos * q_ret, s_pos * log_fav_cap,
-              s_pos * log_sess_cap, q_ret, log_fav_cap, log_sess_cap,
-              d_plat, q98, launch_hi, pre_ratio, math.log(age + 1.0)]
+        xv = [
+            s_pos, s_raw, s_pos * q_ret, s_pos * log_fav_cap,
+            s_pos * log_sess_cap, q_ret, log_fav_cap, log_sess_cap,
+            d_plat, q98, launch_hi, pre_ratio, math.log(age + 1.0),
+        ]
     else:
         bucket = "flat"
         xv = [s_rel, s_neg, q_ret, d_plat, launch_hi, pre_ratio]
     bias, coef, sig = PARAMS[bucket]
     y_mult = bias + dot(coef, xv)
-    z = (math.log(30.0) + last_log + y_mult - log_need) / sig
+    z_score = (math.log(30.0) + last_log + y_mult - log_need) / sig
     cal_b, cal_c = PARAMS["cal"]
-    zf = [z, 1.0 if bucket == "new" else 0.0, 1.0 if bucket == "flat" else 0.0,
-          is_age1, q_ret, launch_hi, d_plat]
+    zf = [
+        z_score,
+        1.0 if bucket == "new" else 0.0,
+        1.0 if bucket == "flat" else 0.0,
+        is_age1,
+        q_ret,
+        launch_hi,
+        d_plat,
+    ]
     logit = max(-30.0, min(30.0, cal_b + dot(cal_c, zf)))
     return 1.0 / (1.0 + math.exp(-logit))
 
 
-def _bars(score):
-    """How many of the 0.2 / 0.4 / 0.6 bars a score clears."""
-    return ((1.0 if score >= 0.2 - 1e-9 else 0.0)
-            + (1.0 if score >= 0.4 - 1e-9 else 0.0)
-            + (1.0 if score >= 0.6 - 1e-9 else 0.0))
-
-
-def pick_count(cands, probs, reg_p):
-    """Choose k (how many of the top-ranked to list) by expected points."""
+def choose_picks(cands, probs, reg_p):
+    """Select top-k prefix maximizing expected hidden points (quiet capped at 2)."""
     if reg_p["none"] > 0.5 or not cands:
         return []
     order = sorted(range(len(cands)), key=lambda i: (-probs[i], cands[i]["id"]))
@@ -219,12 +244,10 @@ def pick_count(cands, probs, reg_p):
     rest_mean = sum(probs[i] for i in order[10:])
     K = len(top_ids)
     max_k = min(K, QUIET_MAX_K) if reg_p["quiet"] > 0.5 else K
-    # Enumerate every breakout subset of the top K: its probability, its
-    # hit count, and the cumulative rank-weight gained by each prefix.
     n_masks = 1 << K
     mask_prob = [0.0] * n_masks
     hits = [0] * n_masks
-    gain = [[0.0] * K for _ in range(n_masks)]
+    cum_gain = [[0.0] * K for _ in range(n_masks)]
     for m in range(n_masks):
         pr = 1.0
         h = 0
@@ -236,16 +259,14 @@ def pick_count(cands, probs, reg_p):
                 g += WEIGHTS[j]
             else:
                 pr *= 1.0 - p[j]
-            gain[m][j] = g
+            cum_gain[m][j] = g
         mask_prob[m] = pr
         hits[m] = h
-    # Poisson tail for breakouts among the candidates past the top 10.
     p_non_none = max(1e-9, 1.0 - reg_p["none"])
     rm = max(0.05, rest_mean)
     pois = [math.exp(-rm) * (rm ** r) / math.factorial(r) for r in range(13)]
     ps = sum(pois)
     pois = [v / ps for v in pois]
-    # Empty list scores 5 points exactly when the week is a none week.
     best_k = 0
     best_val = reg_p["none"] * 5.0
     for k in range(1, max_k + 1):
@@ -255,12 +276,16 @@ def pick_count(cands, probs, reg_p):
             if rw < 1e-4:
                 continue
             if lo >= 10:
-                # Viral: total breakouts always exceed 10, so the
-                # denominator is fixed at CUM_W[10] and no tail is needed.
                 den = CUM_W[10]
                 ev = 0.0
                 for m in range(n_masks):
-                    ev += mask_prob[m] * _bars(gain[m][k - 1] / den)
+                    sc = cum_gain[m][k - 1] / den
+                    pts = (
+                        (1.0 if sc >= 0.2 - 1e-9 else 0.0)
+                        + (1.0 if sc >= 0.4 - 1e-9 else 0.0)
+                        + (1.0 if sc >= 0.6 - 1e-9 else 0.0)
+                    )
+                    ev += mask_prob[m] * pts
                 val_nn += rw * ev * 2.0
             else:
                 ev_reg = 0.0
@@ -269,9 +294,14 @@ def pick_count(cands, probs, reg_p):
                         continue
                     ev_r = 0.0
                     for m in range(n_masks):
-                        total = min(hi, max(lo, hits[m] + r))
-                        den = CUM_W[max(k, min(total, 10))]
-                        ev_r += mask_prob[m] * _bars(gain[m][k - 1] / den)
+                        mt = min(hi, max(lo, hits[m] + r))
+                        sc = cum_gain[m][k - 1] / CUM_W[max(k, min(mt, 10))]
+                        pts = (
+                            (1.0 if sc >= 0.2 - 1e-9 else 0.0)
+                            + (1.0 if sc >= 0.4 - 1e-9 else 0.0)
+                            + (1.0 if sc >= 0.6 - 1e-9 else 0.0)
+                        )
+                        ev_r += mask_prob[m] * pts
                     ev_reg += pr_r * ev_r * 2.0
                 val_nn += rw * ev_reg
         total_val = (1.0 - reg_p["none"]) * val_nn
@@ -281,21 +311,21 @@ def pick_count(cands, probs, reg_p):
     return top_ids[:best_k]
 
 
-def solve(snapshot):
+def solve_snapshot(snapshot):
     games = snapshot.get("games", [])
     if not games:
         return []
-    stats = snapshot_features(games)
-    reg_p = regime_posterior(stats)
+    snap = snapshot_stats(games)
+    reg_p = regime_probs(snap)
     cands = [g for g in games if g["visits"] < ELIGIBLE_LIMIT]
-    probs = [game_probability(g, stats) for g in cands]
-    return pick_count(cands, probs, reg_p)
+    probs = [score_game(g, snap) for g in cands]
+    return choose_picks(cands, probs, reg_p)
 
 
 def run_file(in_path, out_path):
     with open(in_path, "r", encoding="utf-8") as fh:
         snapshot = json.load(fh)
-    picks = solve(snapshot)
+    picks = solve_snapshot(snapshot)
     parent = os.path.dirname(out_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -319,8 +349,10 @@ def main(argv):
         os.makedirs(dst, exist_ok=True)
         for name in sorted(os.listdir(src)):
             if name.endswith(".in"):
-                run_file(os.path.join(src, name),
-                         os.path.join(dst, name[:-3] + ".out"))
+                run_file(
+                    os.path.join(src, name),
+                    os.path.join(dst, name[:-3] + ".out"),
+                )
     else:
         run_file(src, dst)
 
